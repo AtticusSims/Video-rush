@@ -3,23 +3,31 @@ import { useEditor } from '../store';
 import { totalDuration } from '../types';
 
 /**
- * Sequential preview: keeps one <video> per unique video asset
- * pre-loaded, then shows the one whose clip is currently under the
- * playhead and syncs its `currentTime` to `sourceStart + (playhead - clipStart)`.
- * A rAF loop advances the playhead while playing so the UI stays in sync.
+ * Sequential preview.
+ *
+ * We keep one <video> per unique video asset pre-loaded and show the one
+ * whose clip is currently under the playhead. Playback strategy:
+ *
+ *   - Switching clips / manual seeking writes `currentTime` on the
+ *     underlying <video>. This only happens on real transitions, not
+ *     every frame.
+ *   - While playing we let the <video> play naturally and drive the
+ *     timeline playhead *from* its `currentTime` via rAF, rather than
+ *     advancing the playhead in code and forcing the video to follow.
+ *   - When a clip ends we jump the playhead past its end so the next
+ *     clip takes over.
  */
 export function Preview() {
-  const { project, mediaBin, playhead, isPlaying, setPlayhead, setPlaying } = useEditor();
+  const project = useEditor((s) => s.project);
+  const mediaBin = useEditor((s) => s.mediaBin);
+  const playhead = useEditor((s) => s.playhead);
+  const isPlaying = useEditor((s) => s.isPlaying);
+  const setPlayhead = useEditor((s) => s.setPlayhead);
+  const setPlaying = useEditor((s) => s.setPlaying);
+
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
-  const rafRef = useRef<number | null>(null);
-  const lastTsRef = useRef<number | null>(null);
+  const seekingFromStateRef = useRef(false);
 
-  const videoAssets = useMemo(
-    () => mediaBin.filter((a) => a.kind === 'video'),
-    [mediaBin]
-  );
-
-  // Figure out which clip is active for the current playhead.
   const active = useMemo(() => {
     let offset = 0;
     for (const clip of project.videoTrack.clips) {
@@ -27,7 +35,7 @@ export function Preview() {
       if (playhead >= offset && playhead < end) {
         return {
           clip,
-          localTime: playhead - offset,
+          clipStart: offset,
           sourceTime: clip.sourceStart + (playhead - offset)
         };
       }
@@ -36,57 +44,94 @@ export function Preview() {
     return null;
   }, [project.videoTrack.clips, playhead]);
 
-  const timelineDuration = totalDuration(project.videoTrack);
+  const activeClipId = active?.clip.id ?? null;
+  const activeAssetId = active?.clip.assetId ?? null;
 
-  // Sync the active video element's currentTime and play state.
+  // When the active CLIP changes, pause others and hard-sync the new video.
   useEffect(() => {
-    videoRefs.current.forEach((el) => {
-      if (!el.paused) el.pause();
+    videoRefs.current.forEach((el, assetId) => {
+      if (assetId !== activeAssetId && !el.paused) el.pause();
     });
     if (!active) return;
-    const asset = mediaBin.find((a) => a.id === active.clip.assetId);
-    if (!asset) return;
-    const el = videoRefs.current.get(asset.id);
+    const el = videoRefs.current.get(active.clip.assetId);
     if (!el) return;
-    if (Math.abs(el.currentTime - active.sourceTime) > 0.1) {
-      el.currentTime = active.sourceTime;
-    }
+    seekingFromStateRef.current = true;
+    el.currentTime = active.sourceTime;
     el.volume = active.clip.muted ? 0 : Math.min(1, active.clip.volume);
-    if (isPlaying) {
-      el.play().catch(() => { /* autoplay blocked; user gesture needed */ });
-    }
-  }, [active, isPlaying, mediaBin]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeClipId]);
 
-  // rAF loop to advance the playhead while playing.
+  // React to play/pause toggles.
   useEffect(() => {
-    if (!isPlaying) {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-      lastTsRef.current = null;
+    if (!active) return;
+    const el = videoRefs.current.get(active.clip.assetId);
+    if (!el) return;
+    if (isPlaying) {
+      el.play().catch(() => { /* autoplay blocked until user gesture */ });
+    } else {
+      el.pause();
+    }
+  }, [isPlaying, activeAssetId, active]);
+
+  // While playing, advance the timeline playhead from the <video>'s
+  // real currentTime. Uses `getState()` to avoid stale closures.
+  useEffect(() => {
+    if (!isPlaying) return;
+    let raf = 0;
+    const tick = () => {
+      const state = useEditor.getState();
+      let offset = 0;
+      let current: { clip: typeof state.project.videoTrack.clips[number]; start: number } | null = null;
+      for (const c of state.project.videoTrack.clips) {
+        const end = offset + c.sourceDuration;
+        if (state.playhead >= offset && state.playhead < end) {
+          current = { clip: c, start: offset };
+          break;
+        }
+        offset = end;
+      }
+
+      if (!current) {
+        setPlaying(false);
+        setPlayhead(0);
+        return;
+      }
+
+      const el = videoRefs.current.get(current.clip.assetId);
+      if (el && !el.paused) {
+        const localTime = el.currentTime - current.clip.sourceStart;
+        if (localTime >= current.clip.sourceDuration - 0.02) {
+          const nextPlayhead = current.start + current.clip.sourceDuration + 0.005;
+          if (nextPlayhead >= totalDuration(state.project.videoTrack)) {
+            setPlaying(false);
+            setPlayhead(0);
+          } else {
+            setPlayhead(nextPlayhead);
+          }
+        } else if (localTime >= 0) {
+          setPlayhead(current.start + localTime);
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [isPlaying, setPlayhead, setPlaying]);
+
+  // Manual seeks (playhead changes while paused): sync the <video>.
+  useEffect(() => {
+    if (isPlaying) return;
+    if (!active) return;
+    if (seekingFromStateRef.current) {
+      seekingFromStateRef.current = false;
       return;
     }
-    const tick = (ts: number) => {
-      if (lastTsRef.current != null) {
-        const dt = (ts - lastTsRef.current) / 1000;
-        const next = playhead + dt;
-        if (next >= timelineDuration) {
-          setPlayhead(0);
-          setPlaying(false);
-          return;
-        }
-        setPlayhead(next);
-      }
-      lastTsRef.current = ts;
-      rafRef.current = requestAnimationFrame(tick);
-    };
-    rafRef.current = requestAnimationFrame(tick);
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-      lastTsRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, timelineDuration]);
+    const el = videoRefs.current.get(active.clip.assetId);
+    if (!el) return;
+    if (Math.abs(el.currentTime - active.sourceTime) > 0.15) {
+      el.currentTime = active.sourceTime;
+    }
+  }, [playhead, isPlaying, active]);
 
   return (
     <div className="relative w-full h-full flex items-center justify-center">
@@ -96,22 +141,24 @@ export function Preview() {
         </div>
       )}
 
-      {videoAssets.map((asset) => {
-        const isActive = active && active.clip.assetId === asset.id;
-        return (
-          <video
-            key={asset.id}
-            ref={(el) => {
-              if (el) videoRefs.current.set(asset.id, el);
-              else videoRefs.current.delete(asset.id);
-            }}
-            src={asset.url}
-            playsInline
-            preload="auto"
-            className={`max-w-full max-h-full ${isActive ? '' : 'hidden'}`}
-          />
-        );
-      })}
+      {mediaBin
+        .filter((a) => a.kind === 'video')
+        .map((asset) => {
+          const isActive = active && active.clip.assetId === asset.id;
+          return (
+            <video
+              key={asset.id}
+              ref={(el) => {
+                if (el) videoRefs.current.set(asset.id, el);
+                else videoRefs.current.delete(asset.id);
+              }}
+              src={asset.url}
+              playsInline
+              preload="auto"
+              className={`max-w-full max-h-full ${isActive ? '' : 'hidden'}`}
+            />
+          );
+        })}
     </div>
   );
 }
